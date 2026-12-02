@@ -1,0 +1,95 @@
+name: build-cdpro-auth
+
+# 卡密授权 dylib 构建 + 注入 + 传服务器签名
+# push 到 main 自动触发
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'cdpro_guard.m'
+      - 'codemagic-auth.yaml'
+      - '.github/workflows/build-cdpro-auth.yml'
+
+jobs:
+  build:
+    runs-on: macos-13
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show tree
+        run: ls -la
+
+      - name: Build auth dylib
+        run: |
+          echo "=== SDK ==="
+          xcrun --sdk iphoneos --show-sdk-path
+          clang -dynamiclib -fobjc-arc -O2 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -arch arm64 -miphoneos-version-min=16.0 \
+            -framework Foundation -framework UIKit \
+            -o libcdpro_guard.dylib cdpro_guard.m
+          file libcdpro_guard.dylib
+          ls -lh libcdpro_guard.dylib
+
+      - name: Fetch template IPA
+        run: |
+          curl -fsSL -o template.ipa "https://xiaoios.icu/apps/reloc.ipa"
+          ls -lh template.ipa
+
+      - name: Inject dylib
+        run: |
+          python3 - <<'PY'
+          import zipfile, os, shutil, tempfile, plistlib, struct
+          work=tempfile.mkdtemp(prefix="inj_")
+          with zipfile.ZipFile("template.ipa") as z: z.extractall(work)
+          p=os.path.join(work,"Payload")
+          app=[d for d in os.listdir(p) if d.endswith(".app")][0]
+          appdir=os.path.join(p,app)
+          fw=os.path.join(appdir,"Frameworks"); os.makedirs(fw,exist_ok=True)
+          shutil.copy2("libcdpro_guard.dylib", os.path.join(fw,"libcdpro_guard.dylib"))
+          info=plistlib.load(open(os.path.join(appdir,"Info.plist"),"rb"))
+          exe=os.path.join(appdir,info["CFBundleExecutable"])
+          data=bytearray(open(exe,"rb").read())
+          magic=struct.unpack_from("<I",data,0)[0]
+          print("magic",hex(magic))
+          assert magic==0xfeedfacf
+          ncmds,szcmds=struct.unpack_from("<II",data,16)
+          name=b"@executable_path/Frameworks/libcdpro_guard.dylib\x00"
+          cs=(24+len(name)+7)&~7
+          cmd=struct.pack("<IIIIII",0x0c,cs,24,2,0x10000,0x10000)+name
+          cmd+=b"\x00"*(cs-len(cmd))
+          at=32+szcmds
+          data[at:at]=cmd
+          struct.pack_into("<I",data,16,ncmds+1)
+          struct.pack_into("<I",data,20,szcmds+cs)
+          open(exe,"wb").write(data)
+          print("injected cmdsize",cs)
+          with zipfile.ZipFile("injected.ipa","w",zipfile.ZIP_DEFLATED) as z:
+              for root,dirs,files in os.walk(p):
+                  for fn in files:
+                      fp=os.path.join(root,fn)
+                      z.write(fp, os.path.relpath(fp,work))
+          PY
+          ls -lh injected.ipa
+
+      - name: Upload for signing
+        run: |
+          curl -fsSL -X POST \
+            -F "ipa=@injected.ipa" \
+            -F "token=lab2026" \
+            "https://www.xiaoios.cc/api/sign-injected" \
+            -o sign_result.json || true
+          cat sign_result.json || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cdpro-auth-build
+          path: |
+            libcdpro_guard.dylib
+            injected.ipa
+            sign_result.json
+          if-no-files-found: warn
