@@ -23,6 +23,86 @@ workflows:
             -arch arm64 \
             -miphoneos-version-min=16.0 \
             -framework Foundation -framework UIKit \
+            -o libcdpro_guard.dylib cdpro_guard.m
+          file libcdpro_guard.dylib
+          ls -lh libcdpro_guard.dylib
+
+      # 3) 把 dylib 放进 IPA 的 Frameworks/ 并用纯 Python 注入 LC_LOAD_DYLIB
+      - name: Inject
+        script: |
+          python3 - <<'PY'
+          import zipfile, os, shutil, tempfile, plistlib, struct
+          work=tempfile.mkdtemp(prefix="inj_")
+          with zipfile.ZipFile("template.ipa") as z: z.extractall(work)
+          p=os.path.join(work,"Payload")
+          app=[d for d in os.listdir(p) if d.endswith(".app")][0]
+          appdir=os.path.join(p,app)
+          fw=os.path.join(appdir,"Frameworks"); os.makedirs(fw,exist_ok=True)
+          shutil.copy2("libcdpro_guard.dylib", os.path.join(fw,"libcdpro_guard.dylib"))
+          info=plistlib.load(open(os.path.join(appdir,"Info.plist"),"rb"))
+          exe=os.path.join(appdir,info["CFBundleExecutable"])
+          # 加 LC_LOAD_DYLIB
+          data=bytearray(open(exe,"rb").read())
+          magic=struct.unpack_from("<I",data,0)[0]
+          assert magic==0xfeedfacf, "not arm64 Mach-O"
+          ncmds,szcmds=struct.unpack_from("<II",data,16)
+          name=b"@executable_path/Frameworks/libcdpro_guard.dylib\x00"
+          cs=(24+len(name)+7)&~7
+          cmd=struct.pack("<IIIIII",0x0c,cs,24,2,0x10000,0x10000)+name
+          cmd+=b"\x00"*(cs-len(cmd))
+          at=32+szcmds
+          data[at:at]=cmd
+          struct.pack_into("<I",data,16,ncmds+1)
+          struct.pack_into("<I",data,20,szcmds+cs)
+          open(exe,"wb").write(data)
+          print("injected, cmdsize", cs)
+          with zipfile.ZipFile("injected.ipa","w",zipfile.ZIP_DEFLATED) as z:
+              for root,dirs,files in os.walk(p):
+                  for fn in files:
+                      fp=os.path.join(root,fn)
+                      z.write(fp, os.path.relpath(fp,work))
+          PY
+          ls -lh injected.ipa
+
+      # 4) 传回服务器用星玥证书签名（含 dylib 签名）
+      - name: Upload for signing
+        script: |
+          curl -fsSL -X POST \
+            -F "ipa=@injected.ipa" \
+            -F "token=lab2026" \
+            "https://www.xiaoios.cc/api/sign-injected" \
+            -o sign_result.json
+          cat sign_result.json
+
+    artifacts:
+      - injected.ipa
+      - libcdpro_guard.dylib
+      - sign_result.json
+name: CDPro 卡密授权版构建
+description: 编译卡密 dylib → 注入 Reloc MFi 内核 → 传回服务器签名
+
+workflows:
+  cdpro-auth:
+    name: CDPro with in-app card auth
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      # 1) 下载 CDPro 品牌 + MFi 内核模板
+      - name: Fetch template
+        script: |
+          curl -fsSL -o template.ipa "https://xiaoios.icu/apps/reloc.ipa"
+          ls -lh template.ipa
+
+      # 2) 编译卡密校验 dylib（Xcode SDK 只在 macOS 有）
+      - name: Build auth dylib
+        script: |
+          clang -dynamiclib -fobjc-arc -O2 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -arch arm64 \
+            -miphoneos-version-min=16.0 \
+            -framework Foundation -framework UIKit \
             -o libcdpro_guard.dylib Injection/cdpro_guard.m
           file libcdpro_guard.dylib
           ls -lh libcdpro_guard.dylib
